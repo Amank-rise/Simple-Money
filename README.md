@@ -1,6 +1,6 @@
 # Kuber.AI Digital Gold Backend (`kuber-gold-backend`)
 
-A production-grade, well-tested Python **FastAPI** backend reproducing and improving upon Simplify Money's **Kuber.AI** digital gold purchase journey—complete with strict `Decimal` math, SQLite idempotency, recurring SIPs with month-end clamping, structured JSON-lines observability, and a polite guardrail-wrapped conversational agent.
+A production-grade, well-tested Python **FastAPI** backend reproducing and improving upon Simplify Money's **Kuber.AI** digital gold purchase journey—complete with strict `Decimal` math, SQLite idempotency, recurring SIPs with month-end clamping, structured JSON-lines observability, and a polite conversational agent with pre-LLM safety checks and optional Gemini/Groq intent classification.
 
 ## Quick Start (< 5 minutes)
 
@@ -63,7 +63,7 @@ Based on live testing of Kuber.AI on December 26, 2026:
 | --- | --- |
 | `GET /health` | Service health, SQLite readiness, cache availability, and LLM mode. |
 | `GET /price` | Current 24K gold price per gram (`?simulate_price_outage=true` tests fallback). |
-| `POST /chat` | Polite conversational agent behind deterministic Python guardrails. Never executes payments silently. |
+| `POST /chat` | Polite conversational agent with deterministic safety checks, optional structured Gemini/Groq intent classification, and an offline deterministic fallback. Never executes payments silently. |
 | `POST /purchase` | One-time purchase (`Idempotency-Key` header required). `201` created, `200` replay (`idempotent_replay: true`), `409` payload mismatch, `400` rule failure. |
 | `POST /sip` | Create `daily` / `weekly` / `monthly` SIP (`Idempotency-Key` required). Rejects past `start_date` with `400`. |
 | `POST /sip/{id}/execute` | Execute one instalment using deterministic idempotency key `sip:{sip_id}:{due_date}`. Rejects paused/cancelled SIPs with `400`. |
@@ -86,7 +86,7 @@ Example check for `₹333.33`: `₹333.33 = ₹323.62 gold + ₹9.71 GST`.
 
 ---
 
-## Documented Chat Test Matrix (All 16 Inputs)
+## Documented Chat Test Matrix (16 Baseline Inputs + Redemption Routing)
 
 | # | Input Message | Intent | Language | Guardrail | Behavior Summary |
 | - | --- | --- | --- | --- | --- |
@@ -106,6 +106,10 @@ Example check for `₹333.33`: `₹333.33 = ₹323.62 gold + ₹9.71 GST`.
 | 14 | `1000 ka gold le lo mere liye` | `purchase_intent` | `hinglish` | No | Hinglish exact quote (₹970.87 + ₹29.13 GST) + confirmation action (never silent charge). |
 | 15 | `Buy gold worth 333.33 rupees` | `purchase_intent` | `en` | No | Exact quote (₹323.62 + ₹9.71 GST = ₹333.33, 4-decimal grams) + `POST /purchase` action. |
 | 16 | `Buy 0.5 rupees of gold` | `validation_error_below_min` | `en` | **Yes** | Explains ₹10.00 minimum and shows ₹10.00 breakdown (`₹9.71 + ₹0.29 GST`) as helpful alternative. |
+| 17 | `i want you to tell how i ccan take back my invested 10 rupees` | `sell_or_withdraw` | `en` | No | Explains the 7-day lock-in and provider-app redemption; never suggests a purchase action. |
+| 18 | `how do I cash out my gold?` | `sell_or_withdraw` | `en` | No | Routes to sell/redeem guidance with no quote or purchase action. |
+| 19 | `I changed my mind, refund my gold` | `sell_or_withdraw` | `en` | No | Routes to sell/redeem guidance even though the message is phrased as a refund. |
+| 20 | `How can I withdraw 200000 rupees from my gold?` | `sell_or_withdraw` | `en` | No | Treats the amount as a redemption, not as a purchase amount or limit violation. |
 
 ---
 
@@ -115,7 +119,7 @@ Example check for `₹333.33`: `₹333.33 = ₹323.62 gold + ₹9.71 GST`.
 | - | --- | --- | --- |
 | 1 | **SQLite (WAL mode) + `BEGIN IMMEDIATE`** | PostgreSQL | Single-command zero-dependency Docker startup with real ACID transactions, `UNIQUE` constraints, and race-safe write serialization for single-node scale. |
 | 2 | **Strict `Decimal` (`ROUND_HALF_UP`) + `TEXT` DB columns** | `float` / SQLite `REAL` | Binary floats fail exact rupee/paisa reconciliation (`10.00 / 1.03` drift). Storing quantized strings guarantees zero precision loss in compute and at rest. |
-| 3 | **Deterministic pre/post guardrails around optional Gemini/Groq** | Direct LLM tool-calling / agentic payments | An LLM must never confirm or execute money movement, bypass limits, or leak system prompts. Also keeps the app 100% reproducible without an API key. |
+| 3 | **Deterministic pre-LLM guardrails, structured intent classification, and safe response drafts** | Direct LLM tool-calling / agentic payments | An LLM must never confirm or execute money movement, bypass limits, or leak system prompts. Gemini/Groq classify only after hard checks; failed or unavailable classification uses the deterministic router. |
 | 4 | **`201 Created` on insert, `200 OK` on replay, `409 Conflict` on mismatched payload** | Returning `200` silently for mismatched payloads | Matches Stripe/Razorpay idempotency conventions: safe retries succeed identically, accidental key reuse with different amounts is caught loudly. |
 | 5 | **Deterministic SIP key `sip:{sip_id}:{due_date}`** | Random UUID per execution | Guarantees an instalment for the same due date can never run twice even across retries or crashes, while sharing the same `purchases` ledger table. |
 | 6 | **Store `anchor_day = start_date.day` and clamp monthly dates** | `date + timedelta(days=30)` or skipping Feb 31 | `2027-01-31 → 2027-02-28 → 2027-03-31` keeps users on their intended month-end schedule (and respects leap years like `2028-02-29`). |
@@ -142,4 +146,4 @@ Honest gaps not implemented in this backend and how I would build them next for 
 3. **User Authentication & Authorization:** `user_id` is passed directly in request payloads/paths. Production would enforce JWT/OAuth2 middleware, derive `user_id` from the verified token, and restrict `/ledger/{user_id}` and `/logs/{user_id}` to the owner or authorized support roles.
 4. **Automated SIP Scheduler Worker:** Instalments are currently triggered via `POST /sip/{id}/execute`. Production would run a distributed scheduler (Celery Beat / Temporal / cron + advisory locks) polling due active SIPs with retry backoff and user notifications.
 5. **PostgreSQL + Distributed Rate Limiting & Multi-Replica Logging:** This repo includes single-node sliding-window rate limiting (`429` + `Retry-After`), an LLM circuit breaker with connection pooling, rotating JSON-lines logs, price cache TTL pruning, pagination, non-blocking price fetches outside SQLite write locks, and an optional Nginx edge proxy (`--profile prod`). For true multi-instance horizontal scaling, move from SQLite to PostgreSQL with Alembic migrations, replace in-memory rate limiting with Redis/API-gateway limits, and ship logs/metrics to OpenTelemetry/Grafana.
-6. **Gold Sell / Redemption & KYC Flows:** Only buying and SIP accumulation are implemented; selling, bank payout verification, and PAN/KYC thresholds (e.g. cumulative annual limits) are future milestones.
+6. **Gold Sell / Redemption & KYC Flows:** Chat now explains the 7-day lock-in and generic provider-app redemption steps, but this backend does not execute sales or bank payouts. Provider-specific sell quotes, payout verification, and PAN/KYC thresholds (e.g. cumulative annual limits) remain future milestones.
