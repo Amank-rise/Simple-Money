@@ -13,6 +13,8 @@ Safety invariants:
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -160,6 +162,60 @@ def _is_output_safe(text: str) -> bool:
     return not any(phrase in lowered for phrase in BANNED_OUTPUT_PHRASES)
 
 
+class _CircuitBreaker:
+    """Thread-safe circuit breaker to skip slow doomed LLM calls during outages."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._open_until = 0.0
+
+    def allow_request(self) -> bool:
+        with self._lock:
+            return time.monotonic() >= self._open_until
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+    def record_failure(self, threshold: int, reset_seconds: int) -> None:
+        with self._lock:
+            self._failures += 1
+            if self._failures >= max(1, threshold):
+                self._open_until = time.monotonic() + max(1, reset_seconds)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+
+_http_client_lock = threading.Lock()
+_http_client: httpx.Client | None = None
+_circuit_breakers: dict[str, _CircuitBreaker] = {
+    "gemini": _CircuitBreaker(),
+    "groq": _CircuitBreaker(),
+}
+
+
+def _get_http_client() -> httpx.Client:
+    """Return a shared keep-alive httpx.Client instead of opening sockets per request."""
+    global _http_client
+    if _http_client is None:
+        with _http_client_lock:
+            if _http_client is None:
+                _http_client = httpx.Client(
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                )
+    return _http_client
+
+
+def reset_llm_breakers() -> None:
+    for breaker in _circuit_breakers.values():
+        breaker.reset()
+
+
 def _call_gemini(settings: Settings, user_message: str, facts_context: str) -> str | None:
     if not settings.gemini_api_key:
         return None
@@ -185,7 +241,7 @@ def _call_gemini(settings: Settings, user_message: str, facts_context: str) -> s
         ],
         "generationConfig": {"temperature": 0.3, "maxOutputTokens": 220},
     }
-    response = httpx.post(
+    response = _get_http_client().post(
         url,
         params={"key": settings.gemini_api_key},
         json=payload,
@@ -221,7 +277,7 @@ def _call_groq(settings: Settings, user_message: str, facts_context: str) -> str
             },
         ],
     }
-    response = httpx.post(
+    response = _get_http_client().post(
         url,
         headers={"Authorization": f"Bearer {settings.groq_api_key}"},
         json=payload,
@@ -271,11 +327,19 @@ def _maybe_polish_with_llm(
     for provider_name, fn, enabled in providers:
         if not enabled:
             continue
+        breaker = _circuit_breakers[provider_name]
+        if not breaker.allow_request():
+            continue
         try:
             llm_text = fn(settings, user_message, facts_context)
+            breaker.record_success()
             if llm_text and _is_output_safe(llm_text):
                 return llm_text, provider_name
         except Exception:  # noqa: BLE001 — fall back safely to deterministic reply
+            breaker.record_failure(
+                settings.llm_circuit_failure_threshold,
+                settings.llm_circuit_reset_seconds,
+            )
             continue
 
     return draft.reply, "deterministic_fallback"
