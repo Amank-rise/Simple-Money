@@ -1,0 +1,24 @@
+services:
+  kuber-gold-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kuber-gold-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATA_DIR=/app/data
+      - DB_PATH=/app/data/kuber.db
+      - LOG_PATH=/app/data/app.log
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
