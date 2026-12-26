@@ -1,8 +1,7 @@
 """Structured JSON-lines logger writing to both data/app.log and stdout.
 
-Every record carries:
-  timestamp, level, request_id, user_id, event, payload
-so a single user's entire journey can be reconstructed via GET /logs/{user_id}.
+Includes size-based log rotation (app.log -> app.log.1 ... app.log.N) and
+bounded per-user reads so disk and memory stay bounded over time.
 """
 
 from __future__ import annotations
@@ -32,6 +31,26 @@ def _json_default(obj: Any) -> str:
     return str(obj)
 
 
+def _rotate_if_needed(target_path: Path, max_bytes: int, backup_count: int) -> None:
+    if max_bytes <= 0 or backup_count <= 0 or not target_path.exists():
+        return
+    try:
+        if target_path.stat().st_size < max_bytes:
+            return
+        for idx in range(backup_count, 0, -1):
+            dst = target_path.with_name(f"{target_path.name}.{idx}")
+            if idx == backup_count and dst.exists():
+                dst.unlink()
+            if idx > 1:
+                prev = target_path.with_name(f"{target_path.name}.{idx - 1}")
+                if prev.exists():
+                    prev.replace(dst)
+            else:
+                target_path.replace(dst)
+    except OSError:
+        pass
+
+
 def log_event(
     event: str,
     *,
@@ -42,7 +61,8 @@ def log_event(
     log_path: Path | None = None,
 ) -> dict[str, Any]:
     """Emit a single structured JSON-line event to stdout and the configured log file."""
-    target_path = log_path or get_settings().log_path
+    settings = get_settings()
+    target_path = log_path or settings.log_path
     record: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "level": level.upper(),
@@ -56,6 +76,7 @@ def log_event(
     with _log_lock:
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_if_needed(target_path, settings.log_max_bytes, settings.log_backup_count)
             with target_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except OSError:
@@ -71,23 +92,50 @@ def log_event(
     return record
 
 
-def read_user_logs(user_id: str, *, log_path: Path | None = None) -> list[dict[str, Any]]:
-    """Return all JSON-line events matching user_id in chronological order."""
-    target_path = log_path or get_settings().log_path
-    if not target_path.exists():
+def read_user_logs(
+    user_id: str,
+    *,
+    log_path: Path | None = None,
+    limit: int = 500,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Return JSON-line events matching user_id across rotated backups in chronological order."""
+    settings = get_settings()
+    target_path = log_path or settings.log_path
+    files: list[Path] = []
+    for idx in range(settings.log_backup_count, 0, -1):
+        rotated = target_path.with_name(f"{target_path.name}.{idx}")
+        if rotated.exists():
+            files.append(rotated)
+    if target_path.exists():
+        files.append(target_path)
+
+    if not files:
         return []
 
     events: list[dict[str, Any]] = []
+    matched = 0
+    end_index = offset + limit if limit > 0 else None
+
     with _log_lock:
-        with target_path.open("r", encoding="utf-8") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if entry.get("user_id") == user_id:
-                    events.append(entry)
+        for file_path in files:
+            try:
+                with file_path.open("r", encoding="utf-8") as handle:
+                    for raw_line in handle:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if entry.get("user_id") != user_id:
+                            continue
+                        if matched >= offset:
+                            events.append(entry)
+                        matched += 1
+                        if end_index is not None and matched >= end_index:
+                            return events
+            except OSError:
+                continue
     return events
