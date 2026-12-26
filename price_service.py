@@ -1,10 +1,11 @@
-"""Resilient 24K digital gold price provider with SQLite cached fallback."""
+"""Resilient 24K digital gold price provider with TTL caching and SQLite fallback."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -12,7 +13,7 @@ import httpx
 from config import get_settings
 from db import cache_price, get_latest_cached_price
 from logger import log_event
-from money import ZERO, quantize_inr
+from money import ZERO, format_inr, quantize_inr
 
 
 class PriceUnavailableError(RuntimeError):
@@ -25,6 +26,19 @@ class GoldPriceQuote:
     price_source: str
     currency: str
     fetched_at: str
+
+
+def _is_cache_fresh(cached: dict[str, str], ttl_seconds: int) -> bool:
+    if ttl_seconds <= 0:
+        return False
+    try:
+        fetched = datetime.fromisoformat(cached["fetched_at"])
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - fetched).total_seconds()
+        return age <= ttl_seconds
+    except (KeyError, ValueError):
+        return False
 
 
 def _fetch_live_price_from_api(url: str, timeout_seconds: int) -> Decimal:
@@ -59,19 +73,37 @@ def get_gold_price(
     simulate_price_outage: bool = False,
     user_id: str | None = None,
 ) -> GoldPriceQuote:
-    """Return current 24K gold price per gram with automatic cached fallback."""
+    """Return current 24K gold price per gram with TTL caching and fallback."""
     settings = get_settings()
     reason: str | None = None
+    latest_cached = get_latest_cached_price(conn)
 
     if simulate_price_outage:
         reason = "simulated_outage"
     elif settings.gold_price_api_url:
+        # Serve fresh cached live_api quote to avoid hammering upstream or bloating SQLite
+        if (
+            latest_cached is not None
+            and latest_cached["source"] == "live_api"
+            and _is_cache_fresh(latest_cached, settings.price_cache_ttl_seconds)
+        ):
+            return GoldPriceQuote(
+                price_per_gram=Decimal(latest_cached["price_per_gram"]),
+                price_source="live_api",
+                currency=latest_cached["currency"],
+                fetched_at=latest_cached["fetched_at"],
+            )
         try:
             live_price = _fetch_live_price_from_api(
                 settings.gold_price_api_url,
                 settings.price_timeout_seconds,
             )
-            cached = cache_price(conn, live_price, source="live_api")
+            cached = cache_price(
+                conn,
+                live_price,
+                source="live_api",
+                max_rows=settings.price_cache_max_rows,
+            )
             return GoldPriceQuote(
                 price_per_gram=Decimal(cached["price_per_gram"]),
                 price_source="live_api",
@@ -82,7 +114,25 @@ def get_gold_price(
             reason = f"live_api_error: {type(exc).__name__}: {exc}"
     else:
         ref_price = quantize_inr(settings.default_gold_price_per_gram)
-        cached = cache_price(conn, ref_price, source="live_reference")
+        ref_str = format_inr(ref_price)
+        # Reuse existing reference row instead of writing on every read
+        if (
+            latest_cached is not None
+            and latest_cached["price_per_gram"] == ref_str
+            and latest_cached["source"] in ("live_reference", "seed_reference")
+        ):
+            return GoldPriceQuote(
+                price_per_gram=ref_price,
+                price_source="live_reference",
+                currency=latest_cached["currency"],
+                fetched_at=latest_cached["fetched_at"],
+            )
+        cached = cache_price(
+            conn,
+            ref_price,
+            source="live_reference",
+            max_rows=settings.price_cache_max_rows,
+        )
         return GoldPriceQuote(
             price_per_gram=Decimal(cached["price_per_gram"]),
             price_source="live_reference",
@@ -91,8 +141,7 @@ def get_gold_price(
         )
 
     # Fallback path: read latest cached price from SQLite
-    fallback = get_latest_cached_price(conn)
-    if fallback is None:
+    if latest_cached is None:
         log_event(
             "price_unavailable",
             level="ERROR",
@@ -107,15 +156,15 @@ def get_gold_price(
         user_id=user_id,
         payload={
             "reason": reason,
-            "fallback_price_per_gram": fallback["price_per_gram"],
-            "original_source": fallback["source"],
-            "cached_at": fallback["fetched_at"],
+            "fallback_price_per_gram": latest_cached["price_per_gram"],
+            "original_source": latest_cached["source"],
+            "cached_at": latest_cached["fetched_at"],
             "price_source": "cached_fallback",
         },
     )
     return GoldPriceQuote(
-        price_per_gram=Decimal(fallback["price_per_gram"]),
+        price_per_gram=Decimal(latest_cached["price_per_gram"]),
         price_source="cached_fallback",
-        currency=fallback["currency"],
-        fetched_at=fallback["fetched_at"],
+        currency=latest_cached["currency"],
+        fetched_at=latest_cached["fetched_at"],
     )

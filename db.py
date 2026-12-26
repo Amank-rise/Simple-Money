@@ -107,9 +107,11 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE;")
     try:
         yield conn
-        conn.execute("COMMIT;")
+        if conn.in_transaction:
+            conn.execute("COMMIT;")
     except Exception:
-        conn.execute("ROLLBACK;")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
         raise
 
 
@@ -135,7 +137,13 @@ def init_db(db_path: Path | None = None) -> None:
             )
 
 
-def cache_price(conn: sqlite3.Connection, price_per_gram: Decimal, source: str) -> dict[str, str]:
+def cache_price(
+    conn: sqlite3.Connection,
+    price_per_gram: Decimal,
+    source: str,
+    *,
+    max_rows: int = 100,
+) -> dict[str, str]:
     fetched_at = utc_now_iso()
     formatted = format_inr(price_per_gram)
     conn.execute(
@@ -145,6 +153,16 @@ def cache_price(conn: sqlite3.Connection, price_per_gram: Decimal, source: str) 
         """,
         (formatted, source, fetched_at),
     )
+    if max_rows > 0:
+        conn.execute(
+            """
+            DELETE FROM price_cache
+            WHERE id NOT IN (
+                SELECT id FROM price_cache ORDER BY id DESC LIMIT ?
+            );
+            """,
+            (max_rows,),
+        )
     return {
         "price_per_gram": formatted,
         "currency": "INR",
