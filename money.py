@@ -75,14 +75,25 @@ def parse_decimal_strict(raw: object, field_name: str = "amount_inr") -> Decimal
         cleaned = raw.strip().replace(",", "").replace("₹", "")
         if not cleaned:
             raise AmountValidationError(f"{field_name} cannot be empty.")
+        if len(cleaned) > 64:
+            raise AmountValidationError(
+                f"{field_name} is too long to be a valid monetary amount.",
+                code="invalid_amount",
+            )
         try:
             value = Decimal(cleaned)
         except InvalidOperation as exc:
             raise AmountValidationError(f"{field_name} must be a valid decimal number.") from exc
     else:
         # Defensive conversion for JSON numbers decoded before custom parsing.
+        raw_str = str(raw)
+        if len(raw_str) > 64:
+            raise AmountValidationError(
+                f"{field_name} is too long to be a valid monetary amount.",
+                code="invalid_amount",
+            )
         try:
-            value = Decimal(str(raw))
+            value = Decimal(raw_str)
         except InvalidOperation as exc:
             raise AmountValidationError(f"{field_name} must be a valid decimal number.") from exc
 
@@ -106,7 +117,23 @@ def validate_purchase_amount(
             code="non_positive_amount",
         )
 
-    quantized = quantize_inr(amount)
+    # Check upper bound BEFORE quantize() so huge exponents like '1e9999999'
+    # return a clean 400 error instead of raising decimal.InvalidOperation (500).
+    if amount > max_inr:
+        raise AmountValidationError(
+            f"Maximum single transaction limit is ₹{format_inr(max_inr)}. "
+            "Please enter a smaller amount.",
+            code="above_maximum",
+        )
+
+    try:
+        quantized = quantize_inr(amount)
+    except InvalidOperation as exc:
+        raise AmountValidationError(
+            f"{amount} is not a valid INR amount.",
+            code="invalid_amount",
+        ) from exc
+
     if quantized <= ZERO:
         raise AmountValidationError(
             f"Purchase amount is too small. Minimum purchase is ₹{format_inr(min_inr)}.",
