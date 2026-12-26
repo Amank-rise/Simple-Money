@@ -13,6 +13,12 @@ docker compose up --build
 
 The API starts on `http://localhost:8000`. Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
 
+For an optional Nginx edge reverse-proxy profile (adds edge rate limiting, `1m` request body cap, and upstream health checks on port `8080`):
+
+```bash
+docker compose --profile prod up --build
+```
+
 ### Option 2: Local Python
 
 ```bash
@@ -63,8 +69,8 @@ Based on live testing of Kuber.AI on December 26, 2026:
 | `POST /sip/{id}/execute` | Execute one instalment using deterministic idempotency key `sip:{sip_id}:{due_date}`. Rejects paused/cancelled SIPs with `400`. |
 | `POST /sip/{id}/pause` | Pause an active SIP (returns `400` if cancelled). |
 | `POST /sip/{id}/cancel` | Cancel a SIP permanently. |
-| `GET /ledger/{user_id}` | Full purchase history, SIP list, and exact `Decimal` reconciled totals. |
-| `GET /logs/{user_id}` | Reconstructs a single user's entire chronological story from `data/app.log`. |
+| `GET /ledger/{user_id}` | Full purchase history, SIP list, and exact `Decimal` reconciled totals (`?limit=100&offset=0`). |
+| `GET /logs/{user_id}` | Reconstructs a single user's chronological story across rotated `data/app.log*` files (`?limit=500&offset=0`). |
 
 ### Exact Math (3% GST, `ROUND_HALF_UP`)
 
@@ -135,5 +141,5 @@ Honest gaps not implemented in this backend and how I would build them next for 
 2. **Authenticated Live Bullion Price Feed & Quote Lock TTL:** Currently uses a configurable `GOLD_PRICE_API_URL` hook or built-in reference rate. Production would integrate an authenticated MMTC-PAMP/SafeGold feed with a server-side 60–300s quote lock (`quote_id` + expiry) so price slippage between quote and payment is explicitly handled.
 3. **User Authentication & Authorization:** `user_id` is passed directly in request payloads/paths. Production would enforce JWT/OAuth2 middleware, derive `user_id` from the verified token, and restrict `/ledger/{user_id}` and `/logs/{user_id}` to the owner or authorized support roles.
 4. **Automated SIP Scheduler Worker:** Instalments are currently triggered via `POST /sip/{id}/execute`. Production would run a distributed scheduler (Celery Beat / Temporal / cron + advisory locks) polling due active SIPs with retry backoff and user notifications.
-5. **PostgreSQL + Migrations + Rate Limiting:** For multi-instance horizontal scaling, move from SQLite to PostgreSQL with Alembic migrations, add Redis/API-gateway rate limiting on `/chat` and `/purchase`, and export structured logs/metrics to OpenTelemetry/Grafana.
+5. **PostgreSQL + Distributed Rate Limiting & Multi-Replica Logging:** This repo includes single-node sliding-window rate limiting (`429` + `Retry-After`), an LLM circuit breaker with connection pooling, rotating JSON-lines logs, price cache TTL pruning, pagination, non-blocking price fetches outside SQLite write locks, and an optional Nginx edge proxy (`--profile prod`). For true multi-instance horizontal scaling, move from SQLite to PostgreSQL with Alembic migrations, replace in-memory rate limiting with Redis/API-gateway limits, and ship logs/metrics to OpenTelemetry/Grafana.
 6. **Gold Sell / Redemption & KYC Flows:** Only buying and SIP accumulation are implemented; selling, bank payout verification, and PAN/KYC thresholds (e.g. cumulative annual limits) are future milestones.
