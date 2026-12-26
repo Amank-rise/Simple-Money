@@ -61,7 +61,11 @@ def log_event(
         except OSError:
             # Never crash a financial request if disk logging hits a transient error.
             pass
-        sys.stdout.write(line + "\n")
+        try:
+            sys.stdout.write(line + "\n")
+        except UnicodeEncodeError:
+            safe_line = json.dumps(record, ensure_ascii=True, default=_json_default)
+            sys.stdout.write(safe_line + "\n")
         sys.stdout.flush()
 
     return record

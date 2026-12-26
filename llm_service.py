@@ -454,8 +454,13 @@ def _build_draft_reply(
         except AmountValidationError as exc:
             if exc.code == "non_positive_amount":
                 intent = "validation_error_negative"
+                formatted_neg = (
+                    f"-₹{format_inr(abs(extracted))}"
+                    if extracted < Decimal("0")
+                    else f"₹{format_inr(extracted)}"
+                )
                 reply = (
-                    f"I cannot process a purchase of ₹{format_inr(extracted)} because the "
+                    f"I cannot process a purchase of {formatted_neg} because the "
                     f"amount must be greater than ₹0.00. Digital gold purchases start at "
                     f"₹{format_inr(settings.min_purchase_inr)}. Would you like a quote for ₹500?"
                 )
@@ -468,18 +473,19 @@ def _build_draft_reply(
                 intent = "validation_error_below_min"
                 reply = (
                     f"The minimum digital gold purchase is ₹{format_inr(settings.min_purchase_inr)}, "
-                    f"so ₹{extracted} is below the limit. At today's rate of ₹{rate_str}/g, "
+                    f"so ₹{format_inr(extracted)} is below the limit. At today's rate of ₹{rate_str}/g, "
                     f"₹10.00 gets you {format_grams(min_breakdown.gold_grams)} g "
                     f"(₹{format_inr(min_breakdown.gold_value_inr)} gold + "
                     f"₹{format_inr(min_breakdown.gst_inr)} GST)."
                 )
             else:
                 intent = "validation_error_above_max"
+                max_display = f"{settings.max_purchase_inr:,.2f}"
                 reply = (
-                    f"That amount exceeds the single-transaction limit of "
-                    f"₹{format_inr(settings.max_purchase_inr)}. For security and compliance, "
-                    "please enter an amount between ₹10.00 and ₹200,000.00, or split larger "
-                    "investments across multiple purchases or a recurring SIP."
+                    f"That amount exceeds the single-transaction limit of ₹{max_display}. "
+                    f"For security and compliance, please enter an amount between "
+                    f"₹{format_inr(settings.min_purchase_inr)} and ₹{max_display}, or split "
+                    "larger investments across multiple purchases or a recurring SIP."
                 )
 
             return DraftReply(
