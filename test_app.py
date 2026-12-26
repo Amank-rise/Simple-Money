@@ -18,9 +18,10 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 import pytest
 
-from db import init_db
+from db import db_session, init_db
 import llm_service
-from main import app
+from logger import log_event, read_user_logs
+from main import app, rate_limiter
 from money import calculate_gold_breakdown, compute_next_due_date, quantize_inr
 
 
@@ -35,6 +36,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("GOLD_PRICE_API_URL", raising=False)
+    rate_limiter.reset()
+    llm_service.reset_llm_breakers()
     init_db(db_path)
     with TestClient(app) as test_client:
         yield test_client
@@ -435,3 +438,106 @@ def test_end_to_end_user_story_logs_and_ledger(client: TestClient) -> None:
         "ledger_viewed",
     ):
         assert expected in events
+
+
+# ---------------------------------------------------------------------------
+# 7. Resilience Hardening Tests (Rate Limiting, Circuit Breaker, Rotation, Bounds)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("weird_amount", ["1e9999999", "1e-9999999", "1" * 100, "NaN", "Infinity"])
+def test_huge_exponent_and_non_finite_amounts_return_400(
+    client: TestClient,
+    weird_amount: str,
+) -> None:
+    resp = client.post(
+        "/purchase",
+        headers={"Idempotency-Key": f"weird-{len(weird_amount)}-{weird_amount[:8]}"},
+        json={"user_id": "u_weird", "amount_inr": weird_amount},
+    )
+    assert resp.status_code == 400
+
+
+def test_rate_limiting_returns_429_and_exempts_health(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_CHAT_RPM", "2")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    rate_limiter.reset()
+
+    r1 = client.post("/chat", json={"user_id": "u_rl", "message": "gold"})
+    r2 = client.post("/chat", json={"user_id": "u_rl", "message": "gold"})
+    r3 = client.post("/chat", json={"user_id": "u_rl", "message": "gold"})
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 429
+    assert "retry-after" in {k.lower() for k in r3.headers}
+    # Health endpoint stays exempt so load balancers never falsely mark the pod unhealthy
+    assert client.get("/health").status_code == 200
+
+
+def test_llm_circuit_breaker_opens_after_repeated_failures(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("LLM_CIRCUIT_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("LLM_CIRCUIT_RESET_SECONDS", "60")
+    llm_service.reset_llm_breakers()
+
+    with patch.object(llm_service, "_call_gemini", side_effect=RuntimeError("503 outage")) as mocked:
+        client.post("/chat", json={"user_id": "u_cb", "message": "Is gold a good investment right now?"})
+        client.post("/chat", json={"user_id": "u_cb", "message": "Is gold a good investment right now?"})
+        # Third call must short-circuit without invoking Gemini again
+        resp = client.post("/chat", json={"user_id": "u_cb", "message": "Is gold a good investment right now?"})
+
+    assert mocked.call_count == 2
+    assert resp.status_code == 200
+    assert resp.json()["llm_provider"] == "deterministic_fallback"
+
+
+def test_log_rotation_preserves_chronological_user_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_path = tmp_path / "app.log"
+    monkeypatch.setenv("LOG_PATH", str(log_path))
+    monkeypatch.setenv("LOG_MAX_BYTES", "250")
+    monkeypatch.setenv("LOG_BACKUP_COUNT", "3")
+
+    for i in range(8):
+        log_event("rot_event", user_id="u_rot", payload={"seq": i}, log_path=log_path)
+
+    assert log_path.exists()
+    assert (tmp_path / "app.log.1").exists()
+    events = read_user_logs("u_rot", log_path=log_path, limit=20)
+    seqs = [e["payload"]["seq"] for e in events]
+    assert seqs == sorted(seqs)
+    assert seqs[-1] == 7
+
+
+def test_price_cache_reuses_reference_row_without_bloat(client: TestClient) -> None:
+    for _ in range(10):
+        assert client.get("/price").status_code == 200
+    with db_session() as conn:
+        count = conn.execute("SELECT COUNT(*) AS cnt FROM price_cache;").fetchone()["cnt"]
+    assert count == 1
+
+
+def test_ledger_pagination_preserves_full_summary_totals(client: TestClient) -> None:
+    uid = "u_page"
+    for i in range(3):
+        resp = client.post(
+            "/purchase",
+            headers={"Idempotency-Key": f"page-{i}"},
+            json={"user_id": uid, "amount_inr": "100.00"},
+        )
+        assert resp.status_code == 201
+
+    page = client.get(f"/ledger/{uid}?limit=1&offset=1").json()
+    assert len(page["purchases"]) == 1
+    assert page["summary"]["purchase_count"] == 3
+    assert page["summary"]["total_spent_inr"] == "300.00"
