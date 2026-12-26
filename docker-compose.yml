@@ -16,9 +16,30 @@ services:
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  # Optional Nginx edge proxy (rate limiting + body caps + upstream health checks).
+  # Start with: docker compose --profile prod up --build
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: kuber-nginx
+    profiles: ["prod"]
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      kuber-gold-backend:
+        condition: service_healthy
+    restart: unless-stopped
